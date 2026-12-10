@@ -11,7 +11,7 @@ Two tracks are monitored with different rules:
         Clinton Hut -> Mintaro Hut -> Dumpling Hut
   * Routeburn Track - a single night in Lake Mackenzie Hut is enough.
 
-Overall fetch span: arrival between 2026-12-31 and 2027-01-12 (inclusive).
+Overall fetch span: arrival between 2026-12-31 and 2027-01-14 (inclusive).
 Each track can narrow this with its own per-track "start_windows".
 
 ----------------------------------------------------------------------------
@@ -71,7 +71,7 @@ PARTY_SIZE = 2
 # "start_windows" (a list of [begin, end] inclusive ranges). A track without
 # "start_windows" uses this full span.
 START_WINDOW_BEGIN = "2026-12-31"
-START_WINDOW_END = "2027-01-12"
+START_WINDOW_END = "2027-01-14"
 
 # Send a "still watching" heartbeat notification. On ephemeral CI runners a
 # local state file does not persist between runs, so cadence is controlled by
@@ -119,9 +119,11 @@ TRACKS = [
         "place_id": 874,
         "nights": 1,
         "rule": "any_single_night",
-        # 1-night trek. Earliest start we can use is Jan 4.
+        # 1-night trek. Dec 31 - Jan 14, but NOT Jan 7-10 (we are on Kepler
+        # then and cannot do both).
         "start_windows": [
-            ["2027-01-04", "2027-01-12"],
+            ["2026-12-31", "2027-01-06"],
+            ["2027-01-11", "2027-01-14"],
         ],
         "ordered_huts": [
             {"facility_id": 2861, "name": "Lake Mackenzie Hut"},
