@@ -9,9 +9,10 @@ Two tracks are monitored with different rules:
   * Milford Track  - a *fixed* 3-night Great Walk. All three huts must be
     available on consecutive nights, in travel order:
         Clinton Hut -> Mintaro Hut -> Dumpling Hut
-  * Routeburn Track - a single night in either Routeburn hut is enough.
+  * Routeburn Track - a single night in Lake Mackenzie Hut is enough.
 
-Shared search window: arrival between 2026-12-28 and 2027-01-10 (inclusive).
+Overall fetch span: arrival between 2026-12-31 and 2027-01-12 (inclusive).
+Each track can narrow this with its own per-track "start_windows".
 
 ----------------------------------------------------------------------------
 API contract (verified against the live site by capturing the real request the
@@ -65,8 +66,11 @@ CUSTOMER_CLASSIFICATION_ID = 0  # public / default pricing class
 
 PARTY_SIZE = 2
 
-# Shared arrival window for the trip start (inclusive).
-START_WINDOW_BEGIN = "2027-01-02"
+# Shared arrival window for the trip start (inclusive). This is the OVERALL
+# span fetched from the API. Each track may narrow it with its own
+# "start_windows" (a list of [begin, end] inclusive ranges). A track without
+# "start_windows" uses this full span.
+START_WINDOW_BEGIN = "2026-12-31"
 START_WINDOW_END = "2027-01-12"
 
 # Send a "still watching" heartbeat notification. On ephemeral CI runners a
@@ -95,34 +99,47 @@ TRACKS = [
         "place_id": 873,
         "nights": 3,
         "rule": "full_chain",
+        # 3-night trek. Valid starts: Dec 31 - Jan 2 (trek ends before Kepler)
+        # or Jan 11-12 (after Kepler). Jan 3-10 starts are not wanted.
+        "start_windows": [
+            ["2026-12-31", "2027-01-02"],
+            ["2027-01-11", "2027-01-12"],
+        ],
         "ordered_huts": [
             {"facility_id": 2857, "name": "Clinton Hut"},
             {"facility_id": 2859, "name": "Mintaro Hut"},
             {"facility_id": 2858, "name": "Dumpling Hut"},
         ],
     },
-    #{
-    #    "key": "routeburn",
-    #    "name": "Routeburn Track",
-    #    "place_id": 874,
-    #    "nights": 1,
-    #    "rule": "any_single_night",
-    #    "ordered_huts": [
-    #        {"facility_id": 2862, "name": "Routeburn Falls Hut"},
-    #        {"facility_id": 2861, "name": "Lake Mackenzie Hut"},
-    #    ],
-    #},
     {
-        "key": "kepler",
-        "name": "Kepler Track",
-        "place_id": 872,
-        "nights": 2,
-        "rule": "two_huts_consecutive",
+        # We specifically want Lake Mackenzie Hut; a single night there is
+        # enough to book, so only that hut is monitored.
+        "key": "routeburn",
+        "name": "Routeburn Track (Lake Mackenzie Hut)",
+        "place_id": 874,
+        "nights": 1,
+        "rule": "any_single_night",
+        # 1-night trek. Earliest start we can use is Jan 4.
+        "start_windows": [
+            ["2027-01-04", "2027-01-12"],
+        ],
         "ordered_huts": [
-            {"facility_id": 2855, "name": "Luxmore Hut"},
-            {"facility_id": 2854, "name": "Iris Burn Hut"},
+            {"facility_id": 2861, "name": "Lake Mackenzie Hut"},
         ],
     },
+    # Kepler Track — booked (Jan 7-9), so monitoring is disabled. Uncomment to
+    # resume watching Luxmore + Iris Burn.
+    #{
+    #    "key": "kepler",
+    #    "name": "Kepler Track",
+    #    "place_id": 872,
+    #    "nights": 2,
+    #    "rule": "two_huts_consecutive",
+    #    "ordered_huts": [
+    #        {"facility_id": 2855, "name": "Luxmore Hut"},
+    #        {"facility_id": 2854, "name": "Iris Burn Hut"},
+    #    ],
+    #},
     # Lake Waikaremoana — temporarily disabled (Panekire Hut has standing
     # availability, which produced a repeating alert every run). Uncomment this
     # block to resume monitoring Panekire Hut.
@@ -244,13 +261,28 @@ def fetch_track_availability(
   return availability
 
 
+def candidate_start_dates(track: dict) -> list:
+  """Valid trip start dates for a track, as datetimes, sorted ascending.
+
+  Uses the track's own "start_windows" (list of [begin, end] inclusive
+  ranges) when present, otherwise the shared START_WINDOW span.
+  """
+  windows = track.get("start_windows") or [[START_WINDOW_BEGIN, START_WINDOW_END]]
+  dates = set()
+  for begin_s, end_s in windows:
+    d = datetime.strptime(begin_s, "%Y-%m-%d")
+    end = datetime.strptime(end_s, "%Y-%m-%d")
+    while d <= end:
+      dates.add(d)
+      d += timedelta(days=1)
+  return sorted(dates)
+
+
 def find_full_chain_itineraries(track: dict, availability: dict) -> list:
   """Finds contiguous full-chain openings (all huts, in order)."""
-  curr_start = datetime.strptime(START_WINDOW_BEGIN, "%Y-%m-%d")
-  latest_start = datetime.strptime(START_WINDOW_END, "%Y-%m-%d")
   itineraries = []
 
-  while curr_start <= latest_start:
+  for curr_start in candidate_start_dates(track):
     schedule = []
     is_valid_chain = True
 
@@ -273,23 +305,19 @@ def find_full_chain_itineraries(track: dict, availability: dict) -> list:
           "schedule": schedule,
       })
 
-    curr_start += timedelta(days=1)
-
   return itineraries
 
 
 def find_single_night_openings(track: dict, availability: dict) -> list:
   """Finds any single hut-night opening within the window (one night suffices)."""
-  begin = datetime.strptime(START_WINDOW_BEGIN, "%Y-%m-%d")
-  end = datetime.strptime(START_WINDOW_END, "%Y-%m-%d")
+  valid_starts = {d.strftime("%Y-%m-%d") for d in candidate_start_dates(track)}
   openings = []
 
   for hut in track["ordered_huts"]:
     for (fac_id, date_str), bunks in availability.items():
       if fac_id != hut["facility_id"]:
         continue
-      night = datetime.strptime(date_str, "%Y-%m-%d")
-      if begin <= night <= end and bunks >= PARTY_SIZE:
+      if date_str in valid_starts and bunks >= PARTY_SIZE:
         openings.append({"date": date_str, "hut": hut["name"], "bunks": bunks})
 
   openings.sort(key=lambda o: (o["date"], o["hut"]))
@@ -304,12 +332,9 @@ def find_two_huts_consecutive(track: dict, availability: dict) -> list:
     hutA on D + hutB on D+1, and hutB on D + hutA on D+1.
   """
   hut_a, hut_b = track["ordered_huts"][0], track["ordered_huts"][1]
-  begin = datetime.strptime(START_WINDOW_BEGIN, "%Y-%m-%d")
-  end = datetime.strptime(START_WINDOW_END, "%Y-%m-%d")
   itineraries = []
 
-  curr = begin
-  while curr <= end:
+  for curr in candidate_start_dates(track):
     d1 = curr.strftime("%Y-%m-%d")
     d2 = (curr + timedelta(days=1)).strftime("%Y-%m-%d")
     for first, second in ((hut_a, hut_b), (hut_b, hut_a)):
@@ -323,7 +348,6 @@ def find_two_huts_consecutive(track: dict, availability: dict) -> list:
                 {"night": 2, "hut": second["name"], "date": d2, "bunks": b2},
             ],
         })
-    curr += timedelta(days=1)
 
   return itineraries
 
