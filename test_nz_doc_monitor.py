@@ -46,15 +46,16 @@ class FakeResponse:
 
 
 class FakeScraper:
-  """Serves a canned availability payload per placeId; records ntfy posts.
+  """Serves canned API payloads; records ntfy posts.
 
-  Great Walk tracks are keyed by placeId (greatwalkplacefacility); standard
-  huts are keyed by FacilityId (search/grid).
+  Great Walk tracks hit `greatwalkplacefacility` (keyed by placeId); standard
+  huts hit `search/place` (keyed by PlaceId) and read the per-facility
+  `Available` flag.
   """
 
-  def __init__(self, payloads, grid_payloads=None):
+  def __init__(self, payloads, place_payloads=None):
     self.payloads = payloads
-    self.grid_payloads = grid_payloads or {}
+    self.place_payloads = place_payloads or {}
     self.notifications = []
 
   def get(self, url, **kwargs):
@@ -66,34 +67,31 @@ class FakeScraper:
           {"title": headers.get("Title"), "body": data.decode("utf-8")})
       return FakeResponse({})
     body = json.loads(data)
-    if "search/grid" in url:
-      fac_id = body["FacilityId"]
+    if "greatwalkplacefacility" in url:
       return FakeResponse(
-          self.grid_payloads.get(fac_id, {"Facility": {"Units": {}}}))
-    place_id = body["placeId"]
-    return FakeResponse(
-        self.payloads.get(place_id, {"GreatWalkFacilityData": []}))
+          self.payloads.get(body["placeId"], {"GreatWalkFacilityData": []}))
+    if url.endswith("search/place"):
+      return FakeResponse(
+          self.place_payloads.get(body["PlaceId"],
+                                  {"SelectedPlace": {"Facilities": {}}}))
+    return FakeResponse({})
 
 
-def _grid_payload_all_free(track, bunks=5):
-  """Standard-hut grid where `bunks` units are free for the whole trip."""
+def _place_payload(track, available=True):
+  """Standard-hut search/place payload with the facility `Available` flag set."""
   hut = track["ordered_huts"][0]
-  nights = mon.standard_nights(track)
-  units = {}
-  for i in range(bunks):
-    units[str(i)] = {
-        "UnitId": i,
-        "Name": f"Bunk {i}",
-        "IsWebViewable": True,
-        "AllowWebBooking": True,
-        "Slices": {
-            f"{d}T00:00:00": {"IsFree": True, "IsSeason": True,
-                              "IsBlocked": False, "Lock": None,
-                              "ReservationId": 0}
-            for d in nights
-        },
-    }
-  return {"Facility": {"FacilityId": hut["facility_id"], "Units": units}}
+  return {
+      "SelectedPlace": {
+          "PlaceId": track["place_id"],
+          "Name": track["name"],
+          "Facilities": {
+              str(hut["facility_id"]): {
+                  "Name": hut["name"],
+                  "Available": available,
+              }
+          },
+      }
+  }
 
 
 def _payload_all_huts_free(track, bunks=5):
@@ -139,8 +137,8 @@ RULE_TRACKS = [
 def _scraper_for(track, free=True):
   """Builds a FakeScraper serving the right payload format for a track."""
   if track.get("system") == "standard":
-    grid = {track["ordered_huts"][0]["facility_id"]: _grid_payload_all_free(track)}
-    return FakeScraper({}, grid_payloads=grid) if free else FakeScraper({})
+    place = {track["place_id"]: _place_payload(track, available=free)}
+    return FakeScraper({}, place_payloads=place)
   return FakeScraper({track["place_id"]: _payload_all_huts_free(track)}) if free \
       else FakeScraper({})
 
@@ -181,61 +179,31 @@ class CheckTrackEveryRuleTest(_TopicSetTest):
       self.assertIn(track["rule"], known, track["key"])
 
 
-class StandardHutSpanTest(_TopicSetTest):
-  """A multi-night standard-hut stay needs the SAME bunk free every night."""
+class StandardHutAvailabilityTest(_TopicSetTest):
+  """Standard huts alert iff the site's per-facility Available flag is True."""
 
   TRACK = {
       "key": "t_std", "name": "Std Hut", "system": "standard", "place_id": 4,
       "rule": "single_hut_all_nights",
-      "nights_begin": "2026-12-29", "nights_end": "2026-12-31",
+      "nights_begin": "2026-12-29", "nights_end": "2027-01-02",
+      "booking_url": "https://bookings.doc.govt.nz/Web/Default.aspx#!park/4/",
       "ordered_huts": [{"facility_id": 41, "name": "G Hut"}],
   }
 
-  def _grid(self, units):
-    return {"Facility": {"FacilityId": 41, "Units": units}}
-
-  def _unit(self, free_dates):
-    return {
-        "IsWebViewable": True, "AllowWebBooking": True,
-        "Slices": {
-            f"{d}T00:00:00": {"IsFree": True, "IsSeason": True,
-                              "IsBlocked": False, "Lock": None,
-                              "ReservationId": 0}
-            for d in free_dates
-        },
-    }
-
-  def test_no_alert_when_no_bunk_spans_all_nights(self):
-    # Each night has 2 free bunks, but no single bunk is free on all 3 nights.
-    nights = ["2026-12-29", "2026-12-30", "2026-12-31"]
-    units = {
-        "a": self._unit(["2026-12-29", "2026-12-30"]),
-        "b": self._unit(["2026-12-29", "2026-12-30"]),
-        "c": self._unit(["2026-12-31"]),
-        "d": self._unit(["2026-12-31"]),
-    }
-    scraper = FakeScraper({}, grid_payloads={41: self._grid(units)})
-    self.assertIsNone(mon.check_track(scraper, self.TRACK))
-
-  def test_alert_when_two_bunks_span_all_nights(self):
-    nights = ["2026-12-29", "2026-12-30", "2026-12-31"]
-    units = {
-        "a": self._unit(nights),
-        "b": self._unit(nights),
-        "c": self._unit(["2026-12-29"]),  # partial, should not count
-    }
-    scraper = FakeScraper({}, grid_payloads={41: self._grid(units)})
+  def test_alert_when_facility_available(self):
+    scraper = FakeScraper(
+        {}, place_payloads={4: _place_payload(self.TRACK, available=True)})
     result = mon.check_track(scraper, self.TRACK)
     self.assertIsNotNone(result)
-    self.assertIn("2 bunk", result[1])
+    self.assertIn("G Hut", result[1])
 
-  def test_not_web_bookable_unit_excluded(self):
-    nights = ["2026-12-29", "2026-12-30", "2026-12-31"]
-    spanning = self._unit(nights)
-    blocked = self._unit(nights)
-    blocked["AllowWebBooking"] = False
-    units = {"a": spanning, "b": blocked}  # only 1 real bunk -> no alert for 2
-    scraper = FakeScraper({}, grid_payloads={41: self._grid(units)})
+  def test_no_alert_when_facility_not_available(self):
+    scraper = FakeScraper(
+        {}, place_payloads={4: _place_payload(self.TRACK, available=False)})
+    self.assertIsNone(mon.check_track(scraper, self.TRACK))
+
+  def test_no_alert_when_facility_missing(self):
+    scraper = FakeScraper({}, place_payloads={})
     self.assertIsNone(mon.check_track(scraper, self.TRACK))
 
 
@@ -244,10 +212,9 @@ class MainEndToEndTest(_TopicSetTest):
   def test_main_sends_one_alert_per_enabled_track(self):
     gw = {t["place_id"]: _payload_all_huts_free(t)
           for t in mon.TRACKS if t.get("system", "greatwalk") != "standard"}
-    grid = {h["facility_id"]: _grid_payload_all_free(t)
-            for t in mon.TRACKS if t.get("system") == "standard"
-            for h in t["ordered_huts"]}
-    scraper = FakeScraper(gw, grid_payloads=grid)
+    place = {t["place_id"]: _place_payload(t, available=True)
+             for t in mon.TRACKS if t.get("system") == "standard"}
+    scraper = FakeScraper(gw, place_payloads=place)
     original = mon.cloudscraper.create_scraper
     mon.cloudscraper.create_scraper = lambda **kwargs: scraper
     try:

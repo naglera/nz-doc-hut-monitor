@@ -372,7 +372,7 @@ def find_two_huts_consecutive(track: dict, availability: dict) -> list:
   return itineraries
 
 
-STANDARD_GRID_URL = f"{API_BASE}search/grid"
+STANDARD_PLACE_URL = f"{API_BASE}search/place"
 
 
 def standard_nights(track: dict) -> list:
@@ -394,41 +394,49 @@ def standard_nights(track: dict) -> list:
 def fetch_standard_availability(
     scraper: "cloudscraper.CloudScraper", track: dict
 ) -> dict:
-  """Fetches (facility_id, 'YYYY-MM-DD') -> free-bunk count for a standard hut.
+  """Fetches facility_id (str) -> is-available bool for a standard hut.
 
-  Standard (non-Great-Walk) huts use the booking platform's `search/grid`
-  endpoint, which returns a per-unit grid. Each hut "unit" is one bookable
-  bunk; a bunk-night is free when IsFree and IsSeason and not IsBlocked
-  (exactly as the website decides). The date range is passed as StartDate /
-  EndDate, not a night count.
+  Standard (non-Great-Walk) huts are checked with the booking platform's
+  `search/place` endpoint, reading the per-facility `Available` flag. That flag
+  is exactly what the booking site uses to decide whether a facility is
+  bookable for the requested StartDate + Nights stay.
+
+  IMPORTANT: do NOT use the `search/grid` per-bunk `IsFree` slices. Those count
+  physically unreserved bunks and over-report: a hut whose online allocation is
+  full still shows "free" bunk rows, which produced false-positive alerts. The
+  `Available` flag correctly reads False when the site shows the hut full.
   """
   hut = track["ordered_huts"][0]
   nights = standard_nights(track)
   body = {
-      "FacilityId": hut["facility_id"],
+      "Nights": len(nights),
       "StartDate": nights[0],
-      "EndDate": nights[-1],
+      "PlaceId": track["place_id"],
       "customerClassificationId": CUSTOMER_CLASSIFICATION_ID,
       "CustomerId": 0,
-      "UnitCategoryId": 0,
-      "MinVehicleLength": 0,
       "IsADA": False,
       "RestrictADA": False,
+      "MinVehicleLength": 0,
+      "UnitCategoryId": 0,
       "SleepingUnitId": 0,
-      "AmenityIds": [],
-      "UnitTypesGroupIds": [],
-      "InSeasonOnly": True,
-      "UnitSort": "orderby",
+      "AmenityIds": None,
+      "UnitTypesGroupIds": None,
+      "Sort": None,
+      "CountUnits": True,
+      "Longitude": 0,
+      "Latitude": 0,
+      "NearbyLimit": 0,
+      "isSearchAllParks": False,
   }
 
   print(
-      f"📡 {track['name']}: querying facility {hut['facility_id']} "
-      f"({nights[0]} to {nights[-1]})..."
+      f"📡 {track['name']}: querying place {track['place_id']} "
+      f"({nights[0]} + {len(nights)} night(s))..."
   )
 
   try:
     res = scraper.post(
-        STANDARD_GRID_URL, data=json.dumps(body), headers=REQUEST_HEADERS,
+        STANDARD_PLACE_URL, data=json.dumps(body), headers=REQUEST_HEADERS,
         timeout=30,
     )
     print(f"   HTTP Status: {res.status_code}")
@@ -438,64 +446,38 @@ def fetch_standard_availability(
     print(f"   ❌ Failed to retrieve data: {e}")
     return {}
 
-  facility = data.get("Facility") or {}
-  fac_id = facility.get("FacilityId", hut["facility_id"])
-  units = facility.get("Units") or {}
+  selected = data.get("SelectedPlace") or {}
+  facilities = selected.get("Facilities") or {}
+  result = {str(fid): bool(f.get("Available")) for fid, f in facilities.items()}
 
-  # One reservation holds a single physical unit (bunk) for the whole stay, so
-  # availability is per UNIT across the whole range, NOT a per-night bunk count.
-  # Mirror exactly what the booking site treats as web-bookable for a night:
-  #   IsFree and IsSeason and not IsBlocked and Lock is None and ReservationId == 0,
-  # on a unit that is web-viewable and allows web booking.
-  unit_bookable_dates = []  # list[set[str]] - one entry per web-bookable unit
-  for unit in units.values():
-    if not (unit.get("IsWebViewable") and unit.get("AllowWebBooking")):
-      continue
-    dates = set()
-    for slice_key, slice_ in (unit.get("Slices") or {}).items():
-      date_str = str(slice_key).split("T", 1)[0]
-      bookable = (
-          bool(slice_.get("IsFree"))
-          and bool(slice_.get("IsSeason"))
-          and not bool(slice_.get("IsBlocked"))
-          and slice_.get("Lock") is None
-          and not slice_.get("ReservationId")
-      )
-      if date_str and bookable:
-        dates.add(date_str)
-    unit_bookable_dates.append(dates)
-
-  print(f"   📊 {len(unit_bookable_dates)} web-bookable unit(s) in this facility.")
-  return {fac_id: unit_bookable_dates}
+  available = [fid for fid, ok in result.items() if ok]
+  print(f"   📊 available facilities: {available or 'none'}.")
+  return result
 
 
 def find_single_hut_all_nights(track: dict, availability: dict) -> list:
-  """One hut over a fixed set of consecutive nights.
+  """One hut over a fixed consecutive-night stay.
 
-  A party of PARTY_SIZE can book only if at least PARTY_SIZE units are each free
-  for EVERY night of the stay (the same bunk is held for the whole stay). This
-  is stricter than "some bunk free each night": a night-by-night count gives
-  false positives when no single bunk spans all the nights.
+  Alerts only when the booking site's per-facility `Available` flag is True for
+  the whole stay. The flag already means "bookable for all requested nights".
   """
   hut = track["ordered_huts"][0]
-  nights = standard_nights(track)
-  nights_set = set(nights)
-  units = availability.get(hut["facility_id"], [])
-
-  spanning = sum(1 for booked_dates in units if nights_set <= booked_dates)
-  if spanning < PARTY_SIZE:
+  if not availability.get(str(hut["facility_id"]), False):
     return []
 
-  schedule = [{"date": d, "bunks": spanning} for d in nights]
-  return [{"hut": hut["name"], "schedule": schedule, "spanning_units": spanning}]
+  nights = standard_nights(track)
+  return [{
+      "hut": hut["name"],
+      "nights_begin": nights[0],
+      "nights_end": nights[-1],
+      "num_nights": len(nights),
+  }]
 
 
 def format_single_hut_message(track: dict, trip: dict) -> str:
-  nights = [n["date"] for n in trip["schedule"]]
   lines = [
-      f"{trip['hut']}: {trip['spanning_units']} bunk(s) bookable for the whole "
-      f"{len(nights)}-night stay ({nights[0]} to {nights[-1]}), "
-      f"party of {PARTY_SIZE}."
+      f"{trip['hut']}: available to book for the whole {trip['num_nights']}-night "
+      f"stay ({trip['nights_begin']} to {trip['nights_end']})."
   ]
   booking_url = track.get("booking_url")
   if booking_url:
@@ -566,8 +548,8 @@ def check_track(scraper: "cloudscraper.CloudScraper", track: dict):
     if trips:
       trip = trips[0]
       print(
-          f"   🚨 {track['name']}: {trip['spanning_units']} bunk(s) free for "
-          f"all {len(trip['schedule'])} night(s)!"
+          f"   🚨 {track['name']}: available for the whole "
+          f"{trip['num_nights']}-night stay!"
       )
       return (title, format_single_hut_message(track, trip))
   else:
