@@ -76,7 +76,7 @@ class FakeScraper:
 
 
 def _grid_payload_all_free(track, bunks=5):
-  """Standard-hut grid where every night of the trip has `bunks` free bunks."""
+  """Standard-hut grid where `bunks` units are free for the whole trip."""
   hut = track["ordered_huts"][0]
   nights = mon.standard_nights(track)
   units = {}
@@ -84,9 +84,12 @@ def _grid_payload_all_free(track, bunks=5):
     units[str(i)] = {
         "UnitId": i,
         "Name": f"Bunk {i}",
+        "IsWebViewable": True,
+        "AllowWebBooking": True,
         "Slices": {
             f"{d}T00:00:00": {"IsFree": True, "IsSeason": True,
-                              "IsBlocked": False}
+                              "IsBlocked": False, "Lock": None,
+                              "ReservationId": 0}
             for d in nights
         },
     }
@@ -176,6 +179,64 @@ class CheckTrackEveryRuleTest(_TopicSetTest):
              "single_hut_all_nights"}
     for track in mon.TRACKS:
       self.assertIn(track["rule"], known, track["key"])
+
+
+class StandardHutSpanTest(_TopicSetTest):
+  """A multi-night standard-hut stay needs the SAME bunk free every night."""
+
+  TRACK = {
+      "key": "t_std", "name": "Std Hut", "system": "standard", "place_id": 4,
+      "rule": "single_hut_all_nights",
+      "nights_begin": "2026-12-29", "nights_end": "2026-12-31",
+      "ordered_huts": [{"facility_id": 41, "name": "G Hut"}],
+  }
+
+  def _grid(self, units):
+    return {"Facility": {"FacilityId": 41, "Units": units}}
+
+  def _unit(self, free_dates):
+    return {
+        "IsWebViewable": True, "AllowWebBooking": True,
+        "Slices": {
+            f"{d}T00:00:00": {"IsFree": True, "IsSeason": True,
+                              "IsBlocked": False, "Lock": None,
+                              "ReservationId": 0}
+            for d in free_dates
+        },
+    }
+
+  def test_no_alert_when_no_bunk_spans_all_nights(self):
+    # Each night has 2 free bunks, but no single bunk is free on all 3 nights.
+    nights = ["2026-12-29", "2026-12-30", "2026-12-31"]
+    units = {
+        "a": self._unit(["2026-12-29", "2026-12-30"]),
+        "b": self._unit(["2026-12-29", "2026-12-30"]),
+        "c": self._unit(["2026-12-31"]),
+        "d": self._unit(["2026-12-31"]),
+    }
+    scraper = FakeScraper({}, grid_payloads={41: self._grid(units)})
+    self.assertIsNone(mon.check_track(scraper, self.TRACK))
+
+  def test_alert_when_two_bunks_span_all_nights(self):
+    nights = ["2026-12-29", "2026-12-30", "2026-12-31"]
+    units = {
+        "a": self._unit(nights),
+        "b": self._unit(nights),
+        "c": self._unit(["2026-12-29"]),  # partial, should not count
+    }
+    scraper = FakeScraper({}, grid_payloads={41: self._grid(units)})
+    result = mon.check_track(scraper, self.TRACK)
+    self.assertIsNotNone(result)
+    self.assertIn("2 bunk", result[1])
+
+  def test_not_web_bookable_unit_excluded(self):
+    nights = ["2026-12-29", "2026-12-30", "2026-12-31"]
+    spanning = self._unit(nights)
+    blocked = self._unit(nights)
+    blocked["AllowWebBooking"] = False
+    units = {"a": spanning, "b": blocked}  # only 1 real bunk -> no alert for 2
+    scraper = FakeScraper({}, grid_payloads={41: self._grid(units)})
+    self.assertIsNone(mon.check_track(scraper, self.TRACK))
 
 
 class MainEndToEndTest(_TopicSetTest):

@@ -441,46 +441,62 @@ def fetch_standard_availability(
   facility = data.get("Facility") or {}
   fac_id = facility.get("FacilityId", hut["facility_id"])
   units = facility.get("Units") or {}
-  availability: dict = {}
 
+  # One reservation holds a single physical unit (bunk) for the whole stay, so
+  # availability is per UNIT across the whole range, NOT a per-night bunk count.
+  # Mirror exactly what the booking site treats as web-bookable for a night:
+  #   IsFree and IsSeason and not IsBlocked and Lock is None and ReservationId == 0,
+  # on a unit that is web-viewable and allows web booking.
+  unit_bookable_dates = []  # list[set[str]] - one entry per web-bookable unit
   for unit in units.values():
+    if not (unit.get("IsWebViewable") and unit.get("AllowWebBooking")):
+      continue
+    dates = set()
     for slice_key, slice_ in (unit.get("Slices") or {}).items():
       date_str = str(slice_key).split("T", 1)[0]
-      is_free = bool(slice_.get("IsFree"))
-      is_season = bool(slice_.get("IsSeason"))
-      is_blocked = bool(slice_.get("IsBlocked"))
-      if date_str and is_free and is_season and not is_blocked:
-        key = (fac_id, date_str)
-        availability[key] = availability.get(key, 0) + 1
+      bookable = (
+          bool(slice_.get("IsFree"))
+          and bool(slice_.get("IsSeason"))
+          and not bool(slice_.get("IsBlocked"))
+          and slice_.get("Lock") is None
+          and not slice_.get("ReservationId")
+      )
+      if date_str and bookable:
+        dates.add(date_str)
+    unit_bookable_dates.append(dates)
 
-  print(f"   📊 {len(availability)} bookable hut-night(s) in window.")
-  return availability
+  print(f"   📊 {len(unit_bookable_dates)} web-bookable unit(s) in this facility.")
+  return {fac_id: unit_bookable_dates}
 
 
 def find_single_hut_all_nights(track: dict, availability: dict) -> list:
-  """One hut over a fixed set of consecutive nights: ALL must be free.
+  """One hut over a fixed set of consecutive nights.
 
-  Returns a single-item list with the full schedule when every night in the
-  trip has at least PARTY_SIZE free bunks, otherwise an empty list.
+  A party of PARTY_SIZE can book only if at least PARTY_SIZE units are each free
+  for EVERY night of the stay (the same bunk is held for the whole stay). This
+  is stricter than "some bunk free each night": a night-by-night count gives
+  false positives when no single bunk spans all the nights.
   """
   hut = track["ordered_huts"][0]
-  fac_id = hut["facility_id"]
-  schedule = []
-  for date_str in standard_nights(track):
-    free_bunks = availability.get((fac_id, date_str), 0)
-    if free_bunks < PARTY_SIZE:
-      return []
-    schedule.append({"date": date_str, "bunks": free_bunks})
-  return [{"hut": hut["name"], "schedule": schedule}]
+  nights = standard_nights(track)
+  nights_set = set(nights)
+  units = availability.get(hut["facility_id"], [])
+
+  spanning = sum(1 for booked_dates in units if nights_set <= booked_dates)
+  if spanning < PARTY_SIZE:
+    return []
+
+  schedule = [{"date": d, "bunks": spanning} for d in nights]
+  return [{"hut": hut["name"], "schedule": schedule, "spanning_units": spanning}]
 
 
 def format_single_hut_message(track: dict, trip: dict) -> str:
+  nights = [n["date"] for n in trip["schedule"]]
   lines = [
-      f"{trip['hut']}: all {len(trip['schedule'])} night(s) free "
-      f"for {PARTY_SIZE}p:"
+      f"{trip['hut']}: {trip['spanning_units']} bunk(s) bookable for the whole "
+      f"{len(nights)}-night stay ({nights[0]} to {nights[-1]}), "
+      f"party of {PARTY_SIZE}."
   ]
-  for night in trip["schedule"]:
-    lines.append(f"  • {night['date']}: {night['bunks']} bunk(s) free")
   booking_url = track.get("booking_url")
   if booking_url:
     lines.append(f"\nBook: {booking_url}")
@@ -548,9 +564,12 @@ def check_track(scraper: "cloudscraper.CloudScraper", track: dict):
   elif rule == "single_hut_all_nights":
     trips = find_single_hut_all_nights(track, availability)
     if trips:
-      nights = len(trips[0]["schedule"])
-      print(f"   🚨 {track['name']}: all {nights} night(s) free!")
-      return (title, format_single_hut_message(track, trips[0]))
+      trip = trips[0]
+      print(
+          f"   🚨 {track['name']}: {trip['spanning_units']} bunk(s) free for "
+          f"all {len(trip['schedule'])} night(s)!"
+      )
+      return (title, format_single_hut_message(track, trip))
   else:
     print(f"   ⚠ {track['name']}: unknown rule {rule!r}; skipping.")
 
