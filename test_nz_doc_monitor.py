@@ -46,10 +46,15 @@ class FakeResponse:
 
 
 class FakeScraper:
-  """Serves a canned availability payload per placeId; records ntfy posts."""
+  """Serves a canned availability payload per placeId; records ntfy posts.
 
-  def __init__(self, payloads):
+  Great Walk tracks are keyed by placeId (greatwalkplacefacility); standard
+  huts are keyed by FacilityId (search/grid).
+  """
+
+  def __init__(self, payloads, grid_payloads=None):
     self.payloads = payloads
+    self.grid_payloads = grid_payloads or {}
     self.notifications = []
 
   def get(self, url, **kwargs):
@@ -60,9 +65,32 @@ class FakeScraper:
       self.notifications.append(
           {"title": headers.get("Title"), "body": data.decode("utf-8")})
       return FakeResponse({})
-    place_id = json.loads(data)["placeId"]
+    body = json.loads(data)
+    if "search/grid" in url:
+      fac_id = body["FacilityId"]
+      return FakeResponse(
+          self.grid_payloads.get(fac_id, {"Facility": {"Units": {}}}))
+    place_id = body["placeId"]
     return FakeResponse(
         self.payloads.get(place_id, {"GreatWalkFacilityData": []}))
+
+
+def _grid_payload_all_free(track, bunks=5):
+  """Standard-hut grid where every night of the trip has `bunks` free bunks."""
+  hut = track["ordered_huts"][0]
+  nights = mon.standard_nights(track)
+  units = {}
+  for i in range(bunks):
+    units[str(i)] = {
+        "UnitId": i,
+        "Name": f"Bunk {i}",
+        "Slices": {
+            f"{d}T00:00:00": {"IsFree": True, "IsSeason": True,
+                              "IsBlocked": False}
+            for d in nights
+        },
+    }
+  return {"Facility": {"FacilityId": hut["facility_id"], "Units": units}}
 
 
 def _payload_all_huts_free(track, bunks=5):
@@ -98,7 +126,20 @@ RULE_TRACKS = [
      "rule": "two_huts_consecutive",
      "ordered_huts": [{"facility_id": 31, "name": "E Hut"},
                       {"facility_id": 32, "name": "F Hut"}]},
+    {"key": "t_std", "name": "Std Hut", "system": "standard", "place_id": 4,
+     "rule": "single_hut_all_nights",
+     "nights_begin": "2026-12-29", "nights_end": "2027-01-02",
+     "ordered_huts": [{"facility_id": 41, "name": "G Hut"}]},
 ]
+
+
+def _scraper_for(track, free=True):
+  """Builds a FakeScraper serving the right payload format for a track."""
+  if track.get("system") == "standard":
+    grid = {track["ordered_huts"][0]["facility_id"]: _grid_payload_all_free(track)}
+    return FakeScraper({}, grid_payloads=grid) if free else FakeScraper({})
+  return FakeScraper({track["place_id"]: _payload_all_huts_free(track)}) if free \
+      else FakeScraper({})
 
 
 class _TopicSetTest(unittest.TestCase):
@@ -116,7 +157,7 @@ class CheckTrackEveryRuleTest(_TopicSetTest):
   def test_check_track_formats_alert_for_every_rule(self):
     for track in RULE_TRACKS:
       with self.subTest(rule=track["rule"]):
-        scraper = FakeScraper({track["place_id"]: _payload_all_huts_free(track)})
+        scraper = _scraper_for(track, free=True)
         result = mon.check_track(scraper, track)
         self.assertIsNotNone(result, "expected an opening to be detected")
         title, message = result
@@ -127,11 +168,12 @@ class CheckTrackEveryRuleTest(_TopicSetTest):
   def test_check_track_returns_none_when_nothing_free(self):
     for track in RULE_TRACKS:
       with self.subTest(rule=track["rule"]):
-        scraper = FakeScraper({})
+        scraper = _scraper_for(track, free=False)
         self.assertIsNone(mon.check_track(scraper, track))
 
   def test_every_configured_track_uses_a_known_rule(self):
-    known = {"full_chain", "any_single_night", "two_huts_consecutive"}
+    known = {"full_chain", "any_single_night", "two_huts_consecutive",
+             "single_hut_all_nights"}
     for track in mon.TRACKS:
       self.assertIn(track["rule"], known, track["key"])
 
@@ -139,8 +181,12 @@ class CheckTrackEveryRuleTest(_TopicSetTest):
 class MainEndToEndTest(_TopicSetTest):
 
   def test_main_sends_one_alert_per_enabled_track(self):
-    scraper = FakeScraper(
-        {t["place_id"]: _payload_all_huts_free(t) for t in mon.TRACKS})
+    gw = {t["place_id"]: _payload_all_huts_free(t)
+          for t in mon.TRACKS if t.get("system", "greatwalk") != "standard"}
+    grid = {h["facility_id"]: _grid_payload_all_free(t)
+            for t in mon.TRACKS if t.get("system") == "standard"
+            for h in t["ordered_huts"]}
+    scraper = FakeScraper(gw, grid_payloads=grid)
     original = mon.cloudscraper.create_scraper
     mon.cloudscraper.create_scraper = lambda **kwargs: scraper
     try:

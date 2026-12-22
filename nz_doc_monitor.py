@@ -1,4 +1,4 @@
-"""DOC Great Walk hut-availability monitor (Milford + Routeburn).
+"""DOC hut-availability monitor (Great Walks + standard huts).
 
 Polls the New Zealand Department of Conservation (DOC) booking platform
 (Tyler Technologies "RDR" reservation system behind https://bookings.doc.govt.nz)
@@ -127,6 +127,24 @@ TRACKS = [
         ],
         "ordered_huts": [
             {"facility_id": 2861, "name": "Lake Mackenzie Hut"},
+        ],
+    },
+    {
+        # Brewster Hut is a standard serviced hut (Mount Aspiring NP), NOT a
+        # Great Walk, so it is fetched from the booking platform's `search/grid`
+        # endpoint instead of `greatwalkplacefacility`. Fixed trip: arrive
+        # 29 Dec 2026, depart 3 Jan 2027 -> 5 nights, all of which must be free
+        # at the same time.
+        "key": "brewster",
+        "name": "Brewster Hut",
+        "system": "standard",
+        "place_id": 707,
+        "rule": "single_hut_all_nights",
+        "nights_begin": "2026-12-29",
+        "nights_end": "2027-01-02",
+        "booking_url": "https://bookings.doc.govt.nz/Web/Default.aspx#!park/707/",
+        "ordered_huts": [
+            {"facility_id": 2371, "name": "Brewster Hut"},
         ],
     },
     # Kepler Track — booked (Jan 7-9), so monitoring is disabled. Uncomment to
@@ -354,6 +372,121 @@ def find_two_huts_consecutive(track: dict, availability: dict) -> list:
   return itineraries
 
 
+STANDARD_GRID_URL = f"{API_BASE}search/grid"
+
+
+def standard_nights(track: dict) -> list:
+  """Night dates (YYYY-MM-DD) a standard-hut trip needs, ascending.
+
+  Inclusive range [nights_begin, nights_end]; nights_end is the last night
+  slept (checkout is the morning after).
+  """
+  begin = datetime.strptime(track["nights_begin"], "%Y-%m-%d")
+  end = datetime.strptime(track["nights_end"], "%Y-%m-%d")
+  dates = []
+  d = begin
+  while d <= end:
+    dates.append(d.strftime("%Y-%m-%d"))
+    d += timedelta(days=1)
+  return dates
+
+
+def fetch_standard_availability(
+    scraper: "cloudscraper.CloudScraper", track: dict
+) -> dict:
+  """Fetches (facility_id, 'YYYY-MM-DD') -> free-bunk count for a standard hut.
+
+  Standard (non-Great-Walk) huts use the booking platform's `search/grid`
+  endpoint, which returns a per-unit grid. Each hut "unit" is one bookable
+  bunk; a bunk-night is free when IsFree and IsSeason and not IsBlocked
+  (exactly as the website decides). The date range is passed as StartDate /
+  EndDate, not a night count.
+  """
+  hut = track["ordered_huts"][0]
+  nights = standard_nights(track)
+  body = {
+      "FacilityId": hut["facility_id"],
+      "StartDate": nights[0],
+      "EndDate": nights[-1],
+      "customerClassificationId": CUSTOMER_CLASSIFICATION_ID,
+      "CustomerId": 0,
+      "UnitCategoryId": 0,
+      "MinVehicleLength": 0,
+      "IsADA": False,
+      "RestrictADA": False,
+      "SleepingUnitId": 0,
+      "AmenityIds": [],
+      "UnitTypesGroupIds": [],
+      "InSeasonOnly": True,
+      "UnitSort": "orderby",
+  }
+
+  print(
+      f"📡 {track['name']}: querying facility {hut['facility_id']} "
+      f"({nights[0]} to {nights[-1]})..."
+  )
+
+  try:
+    res = scraper.post(
+        STANDARD_GRID_URL, data=json.dumps(body), headers=REQUEST_HEADERS,
+        timeout=30,
+    )
+    print(f"   HTTP Status: {res.status_code}")
+    res.raise_for_status()
+    data = res.json()
+  except Exception as e:  # noqa: BLE001 - treat any fetch error as "no data this run"
+    print(f"   ❌ Failed to retrieve data: {e}")
+    return {}
+
+  facility = data.get("Facility") or {}
+  fac_id = facility.get("FacilityId", hut["facility_id"])
+  units = facility.get("Units") or {}
+  availability: dict = {}
+
+  for unit in units.values():
+    for slice_key, slice_ in (unit.get("Slices") or {}).items():
+      date_str = str(slice_key).split("T", 1)[0]
+      is_free = bool(slice_.get("IsFree"))
+      is_season = bool(slice_.get("IsSeason"))
+      is_blocked = bool(slice_.get("IsBlocked"))
+      if date_str and is_free and is_season and not is_blocked:
+        key = (fac_id, date_str)
+        availability[key] = availability.get(key, 0) + 1
+
+  print(f"   📊 {len(availability)} bookable hut-night(s) in window.")
+  return availability
+
+
+def find_single_hut_all_nights(track: dict, availability: dict) -> list:
+  """One hut over a fixed set of consecutive nights: ALL must be free.
+
+  Returns a single-item list with the full schedule when every night in the
+  trip has at least PARTY_SIZE free bunks, otherwise an empty list.
+  """
+  hut = track["ordered_huts"][0]
+  fac_id = hut["facility_id"]
+  schedule = []
+  for date_str in standard_nights(track):
+    free_bunks = availability.get((fac_id, date_str), 0)
+    if free_bunks < PARTY_SIZE:
+      return []
+    schedule.append({"date": date_str, "bunks": free_bunks})
+  return [{"hut": hut["name"], "schedule": schedule}]
+
+
+def format_single_hut_message(track: dict, trip: dict) -> str:
+  lines = [
+      f"{trip['hut']}: all {len(trip['schedule'])} night(s) free "
+      f"for {PARTY_SIZE}p:"
+  ]
+  for night in trip["schedule"]:
+    lines.append(f"  • {night['date']}: {night['bunks']} bunk(s) free")
+  booking_url = track.get("booking_url")
+  if booking_url:
+    lines.append(f"\nBook: {booking_url}")
+  return "\n".join(lines)
+
+
 def format_full_chain_message(track: dict, itineraries: list) -> str:
   lines = [
       f"{track['name']}: found {len(itineraries)} full "
@@ -383,14 +516,16 @@ def format_single_night_message(track: dict, openings: list) -> str:
 
 def check_track(scraper: "cloudscraper.CloudScraper", track: dict):
   """Returns (title, message) if an opening is found, else None."""
-  window_days = (
-      datetime.strptime(START_WINDOW_END, "%Y-%m-%d")
-      - datetime.strptime(START_WINDOW_BEGIN, "%Y-%m-%d")
-  ).days
-  # Request enough days to cover the whole window plus one trip length.
-  request_nights = window_days + track["nights"] + 1
-
-  availability = fetch_track_availability(scraper, track, request_nights)
+  if track.get("system", "greatwalk") == "standard":
+    availability = fetch_standard_availability(scraper, track)
+  else:
+    window_days = (
+        datetime.strptime(START_WINDOW_END, "%Y-%m-%d")
+        - datetime.strptime(START_WINDOW_BEGIN, "%Y-%m-%d")
+    ).days
+    # Request enough days to cover the whole window plus one trip length.
+    request_nights = window_days + track["nights"] + 1
+    availability = fetch_track_availability(scraper, track, request_nights)
 
   rule = track["rule"]
   title = f"🚨 {track['name'].upper()} OPENING FOUND!"
@@ -410,6 +545,12 @@ def check_track(scraper: "cloudscraper.CloudScraper", track: dict):
     if openings:
       print(f"   🚨 {track['name']}: {len(openings)} single-night opening(s)!")
       return (title, format_single_night_message(track, openings))
+  elif rule == "single_hut_all_nights":
+    trips = find_single_hut_all_nights(track, availability)
+    if trips:
+      nights = len(trips[0]["schedule"])
+      print(f"   🚨 {track['name']}: all {nights} night(s) free!")
+      return (title, format_single_hut_message(track, trips[0]))
   else:
     print(f"   ⚠ {track['name']}: unknown rule {rule!r}; skipping.")
 
@@ -431,9 +572,8 @@ def maybe_send_daily_heartbeat(scraper, any_hits: bool) -> None:
   msg = (
       f"DOC monitor is alive ✅\n"
       f"Daily check OK — {status}.\n"
-      f"Window {START_WINDOW_BEGIN} to {START_WINDOW_END}, party of {PARTY_SIZE}.\n"
-      f"Tracks: Milford (3-night chain), Routeburn (1 night), "
-      f"Kepler (Luxmore + Iris Burn, 2 consecutive nights)."
+      f"Party of {PARTY_SIZE}.\n"
+      f"Tracks: {', '.join(t['name'] for t in TRACKS)}."
   )
   send_push_notification(
       "DOC monitor daily check", msg, scraper,
